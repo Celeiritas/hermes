@@ -15,7 +15,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest import mock
 
-from hermes import config, log
+from hermes import config, door, log
 from hermes.fetch import github
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -338,10 +338,40 @@ class FetchGithubTest(unittest.TestCase):
     def test_a_compare_github_no_longer_has_is_sent_as_rewritten(self):
         self.first_look()
         self.main("you/argus-ui", A2)                                      # no compare answer: GitHub says 404
+        self.api.answers["/repos/you/argus-ui/commits/%s" % A2] = (200, A2.encode(), {})   # but it knows the new commit
         code, out, err = self.fetch()
         self.assertEqual(code, 0, err)
         self.assertIn("main was rewritten", err)
         self.assertEqual(self.delivered()["argus-ui-a2a2a2a.json"]["previous"], A1)
+        self.assertEqual(self.api.calls[1]["headers"]["accept"], "application/vnd.github.sha")   # the sha alone
+
+    def test_a_commit_the_api_does_not_know_yet_is_asked_again_not_called_rewritten(self):
+        self.first_look()
+        self.main("you/argus-ui", A2)                  # ls-remote sees the push; the API answers 404 for both calls
+        code, out, err = self.fetch()
+        self.assertEqual(code, 1)
+        self.assertIn("you/argus-ui: main moved, but GitHub does not know a2a2a2a yet; nothing is sent, the next run asks again", err)
+        self.assertNotIn("rewritten", err)
+        self.assertEqual(self.api.paths(), ["/repos/you/argus-ui/compare/%s...%s" % (A1, A2), "/repos/you/argus-ui/commits/%s" % A2])
+        self.assertEqual((self.delivered(), json.loads(self.state.read_text())["repos"]["you/argus-ui"]["sha"]), ({}, A1))
+        self.compare("you/argus-ui", A1, A2)                               # the API caught up
+        code, out, err = self.fetch()
+        self.assertEqual((code, err), (0, ""), err)
+        self.assertEqual(self.delivered()["argus-ui-a2a2a2a.json"]["version"], "4.72.1")
+
+    def test_main_older_than_what_zeus_deployed_is_a_warning_not_a_request(self):
+        self.first_look()
+        self.zeus_deployed("you/argus-ui", A3)         # Zeus deployed A3 (Re-check) before Hermes looked again
+        self.main("you/argus-ui", A2)                  # then main was force-pushed back to A2, between A1 and A3
+        self.compare("you/argus-ui", A1, A2)
+        self.compare("you/argus-ui", A3, A2, status="behind")
+        code, out, err = self.fetch()
+        self.assertEqual(code, 0, err)
+        self.assertIn("warning: you/argus-ui: main is a2a2a2a, older than a3a3a3a that Zeus deployed (a force-push?); "
+                      "no deploy request", err)
+        self.assertEqual(self.delivered(), {})
+        self.assertEqual(len(self.api.calls), 2)
+        self.assertEqual(json.loads(self.state.read_text())["repos"]["you/argus-ui"]["sha"], A2)   # said once
 
     # --- previous is what Zeus deployed (H1) ---
     def zeus_deployed(self, repo, sha):
@@ -417,18 +447,82 @@ class FetchGithubTest(unittest.TestCase):
         self.assertEqual(json.loads(self.state.read_text())["repos"]["you/argus-ui"]["sha"], A1)
         self.assertIn("KeyError", (self.home / ".local/share/hermes/log/fetch-errors.log").read_text())
 
-    def test_a_held_request_goes_through_the_door_again_on_the_next_run(self):
+    # --- held requests (Janus did not answer) get the kept requests' check ---
+    def hold(self, *moves):
+        """main moves (repo, old, new) while Janus is away: each request is held."""
         self.first_look()
-        self.main("you/argus-ui", A2)
-        self.compare("you/argus-ui", A1, A2)
+        for repo, old, new in moves:
+            self.main(repo, new)
+            self.compare(repo, old, new)
         code, out, err = self.fetch(HERMES_JANUS=str(self.home / "no-janus"))
         self.assertEqual(code, 1)
-        self.assertIn("argus-ui-a2a2a2a.json: held", out)
-        self.assertEqual(self.delivered(), {})
-        code, out, err = self.fetch()                                      # Janus is back: no new commit, still delivered
+        held = {i["name"]: i for i in self.held()}
+        self.assertEqual(sorted(held), sorted("%s-%s.json" % (r.split("/")[1], n[:7]) for r, o, n in moves))
+        return held
+
+    def held(self):
+        return log.items(door.load(os.environ), "held")
+
+    def set_aside(self):
+        return sorted(p.name for p in (self.home / ".local/share/hermes").glob(".set-aside-*/*"))
+
+    def test_a_held_request_goes_through_the_door_again_while_it_is_main_s_tip(self):
+        held = self.hold(("you/argus-ui", A1, A2))
+        seen = json.loads((Path(held["argus-ui-a2a2a2a.json"]["path"]) / "data").read_text())["seen"]
+        self.main("you/argus-ui", "offline")                               # not looked at: it stays held
+        code, out, err = self.fetch()
+        self.assertEqual((code, self.delivered()), (1, {}))
+        self.assertEqual(list({i["name"] for i in self.held()}), ["argus-ui-a2a2a2a.json"])
+        self.main("you/argus-ui", A2)
+        code, out, err = self.fetch()                                      # Janus is back, main still A2: it goes
         self.assertEqual((code, err), (0, ""), err)
         self.assertIn("argus-ui-a2a2a2a.json: delivered", out)
-        self.assertEqual(list(self.delivered()), ["argus-ui-a2a2a2a.json"])
+        self.assertEqual(self.delivered()["argus-ui-a2a2a2a.json"]["seen"], seen)   # the same arrival, as it was
+        self.assertEqual((self.held(), self.set_aside()), ([], []))
+
+    def test_a_held_request_is_set_aside_when_a_newer_one_goes(self):
+        held = self.hold(("you/argus-ui", A1, A2))
+        self.main("you/argus-ui", A3)                                      # main moved on while it was held
+        self.compare("you/argus-ui", A2, A3)
+        code, out, err = self.fetch()
+        self.assertEqual((code, err), (0, ""), err)
+        self.assertIn("you/argus-ui: the held request for a2a2a2a is set aside: another request of you/argus-ui goes this run", out)
+        self.assertEqual(list(self.delivered()), ["argus-ui-a3a3a3a.json"])   # never the older one beside it
+        self.assertEqual(self.set_aside(), [held["argus-ui-a2a2a2a.json"]["id"]])
+        lines = [e for f in log.files() for e in map(json.loads, f.read_text(encoding="utf-8").splitlines())]
+        self.assertIn(("argus-ui-a2a2a2a.json", "discarded", "github"), [(e["name"], e["outcome"], e["from"]) for e in lines])
+
+    def test_a_held_request_no_longer_at_the_tip_or_deployed_is_set_aside(self):
+        self.hold(("you/argus-ui", A1, A2), ("you/hermes", H1, H2))
+        self.main("you/argus-ui", A1)                                      # force-pushed back
+        self.compare("you/argus-ui", A2, A1, status="behind")
+        self.zeus_deployed("you/hermes", H2)                               # Zeus took the other one by Re-check
+        code, out, err = self.fetch()
+        self.assertEqual(code, 0, err)
+        self.assertIn("you/argus-ui: the held request for a2a2a2a is set aside: it is no longer main's tip", out)
+        self.assertIn("you/hermes: the held request for b2b2b2b is set aside: Zeus deployed it", out)
+        self.assertEqual((self.delivered(), self.held()), ({}, []))
+        self.assertEqual(len(self.set_aside()), 2)
+
+    def test_a_held_request_goes_as_a_fresh_copy_when_old_or_zeus_moved(self):
+        held = self.hold(("you/argus-ui", A1, A2), ("you/hermes", H1, H2))
+        self.zeus_deployed("you/argus-ui", "f" * 40)                       # Zeus deployed something else meanwhile
+        with mock.patch.object(github, "REFRESH", 10 ** 9):
+            code, out, err = self.fetch()
+        self.assertEqual((code, err), (0, ""), err)
+        self.assertIn("you/argus-ui: the held request for a2a2a2a goes again as a fresh copy", out)
+        got = self.delivered()
+        self.assertEqual(got["argus-ui-a2a2a2a.json"]["previous"], "f" * 40)
+        self.assertEqual(got["hermes-b2b2b2b.json"]["previous"], H1)       # recent and unchanged: as it was
+        self.assertEqual(self.set_aside(), [held["argus-ui-a2a2a2a.json"]["id"]])
+        held = self.hold(("you/argus-ui", A2, A3))                         # and one held for over a day
+        with mock.patch.object(github, "REFRESH", -1):
+            code, out, err = self.fetch()
+        self.assertEqual((code, err), (0, ""), err)
+        self.assertIn("you/argus-ui: the held request for a3a3a3a goes again as a fresh copy", out)
+        self.assertIn("argus-ui-a3a3a3a.json", self.delivered())
+        self.assertIn(held["argus-ui-a3a3a3a.json"]["id"], self.set_aside())
+        self.assertTrue(github.stale("2026-01-01T00:00:00+00:00") and github.stale(None) and not github.stale(log.now()))
 
     def test_github_unreachable_is_a_failure_and_the_others_still_go(self):
         self.first_look()

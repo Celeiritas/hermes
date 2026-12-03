@@ -11,7 +11,7 @@ hermes-github.timer (hourly, Persistent) ─▶ hermes fetch github
    main moved ─▶ GitHub REST API, anonymous: which way it moved, what changed since Zeus's deploy, VERSION, checks
                  ─▶ <name>-<sha7>.json ─▶ <stage>/in/ ─▶ the door: janus check
                  ─▶ ~/.local/share/zeus/requests/ ─▶ zeus-queue.path ─▶ Throne
-   main moved back (force-push) ─▶ a warning, no request
+   main moved back (force-push), or behind what Zeus deployed ─▶ a warning, no request
    GitHub can't say which way it moved (rate limit, no network) ─▶ nothing sent, state kept, the next run asks again
 ```
 
@@ -26,7 +26,7 @@ hermes-github.timer (hourly, Persistent) ─▶ hermes fetch github
 | `repos` | optional: the repositories to watch, as `owner/name`. **Left out, Hermes watches Zeus's allowlist** (`~/.config/zeus/repos.json`, or `$ZEUS_CONFIG`): every repository of kind `git` there. A `staged-pack` repository is skipped (Zeus takes its deploys only from a pack staged on the server), and so is anything that is not `owner/name`. An explicit list has no such filter: what Zeus doesn't allow, he refuses into his History |
 | `keys` | optional: Hermes's own **read-only deploy key** for a private repository, by `owner/name`. Zeus's keys and ssh aliases are never used |
 
-The address is always made from `owner/name`: `https://github.com/<owner>/<name>.git`, anonymous, or `git@github.com:<owner>/<name>.git` with the key alone (`ssh -i <key> -o IdentitiesOnly=yes -o BatchMode=yes`). No url, command or branch is ever taken from a config; the branch is `main`, fixed in code.
+The address is always made from `owner/name`: `https://github.com/<owner>/<name>.git`, anonymous, or `git@github.com:<owner>/<name>.git` with that key (`ssh -i <key> -o IdentitiesOnly=yes -o BatchMode=yes`). No url, command or branch is ever taken from Hermes's or Zeus's config; the branch is `main`, fixed in code. **Hermes runs the host's own `git` and `ssh`, with the host's git and ssh config** (`~/.gitconfig`, `/etc/gitconfig`, `~/.ssh/config`: proxies, aliases), so keep the `github.com` entries there free of other keys and tokens: a `url.*.insteadOf` rule, an `http.extraHeader` or an `IdentityFile` under `Host github.com` would be used by Hermes's calls too (see "Choices the owner accepts").
 
 **Private repositories.** One that Zeus's allowlist marks `"private": true` is skipped with one line until `keys` names a key that exists. A repository in `repos` that GitHub wants a login for (private, or not there) is skipped with one line too; it does not fail the run. With a key, Hermes watches it, but the anonymous API cannot see it, so its request carries only `repo`, `sha`, `previous` and `seen`, and **Hermes cannot tell a backwards move from a forward one there**: such a move is sent as a request. Zeus still checks the commit is on `main`, and the owner approves every deploy.
 
@@ -47,7 +47,9 @@ The address is always made from `owner/name`: `https://github.com/<owner>/<name>
 - The whole message stays under **4 KB**, the size Janus's `deploy-request` kind allows (Zeus takes up to 64 KB): changelog lines are dropped from the end until it fits. Control characters, zero-width and direction-changing characters become spaces, and a character that cannot be written as UTF-8 becomes `?`, so a pull request's title cannot hide or reorder what the Throne's card says.
 - A `version` or `checks` that the API could not give is left out, with one line saying so; the request still goes. The compares are not optional: see "What a run costs".
 
-It is staged like any arrival (`meta.json`: `"sender": { "via": "fetch", "fetch": "github" }`, `"message": { "type": "deploy-request" }`), so **Janus checks it at the door** (sender `fetch:github`, kind `deploy-request`, his `deploy-request-fields` shape check) and the log has one line for it, `from` `github`. A request Janus could not check yet (held) goes through the door again on every run.
+It is staged like any arrival (`meta.json`: `"sender": { "via": "fetch", "fetch": "github" }`, `"message": { "type": "deploy-request" }`), so **Janus checks it at the door** (sender `fetch:github`, kind `deploy-request`, his `deploy-request-fields` shape check) and the log has one line for it, `from` `github`.
+
+**A request Janus could not check yet (held)** gets the kept requests' check on every run, before anything new is staged. It goes through the door again, as it is, only while its commit is still `main`'s tip, Zeus has not deployed it and no other request of its repository goes that run; otherwise it is set aside like `hermes discard` does (`~/.local/share/hermes/.set-aside-<date>-<time>/<id>/`, never deleted; the log says why), with one line. One held for over a day, or whose `previous` is no longer what Zeus deployed, is set aside for a fresh copy (`seen` now, `previous` what Zeus deployed), since Zeus counts his 72 hours from `seen`. A repository that could not be looked at keeps its held request for the next run. So an older commit never reaches Zeus beside a newer one.
 
 ## What a run costs
 | Run | git | GitHub REST API |
@@ -55,20 +57,27 @@ It is staged like any arrival (`meta.json`: `"sender": { "via": "fetch", "fetch"
 | nothing moved (most hours) | one `ls-remote` per repository, a few hundred bytes each | **0 calls**; nothing is written |
 | a repository's `main` moved | the same | **2 to 4 calls** for it: the compare from the commit Hermes saw last (which way `main` moved), the compare from what Zeus deployed (only when that is another commit), `VERSION` (only when the compare does not show it), the check runs |
 | `main` moved back | the same | 1 call (the first compare), then a warning |
+| GitHub answers 404 for the first compare | the same | 1 more call: does GitHub know the new commit at all? |
 | `main` is what Zeus deployed | the same | 0 calls |
 
 `ls-remote` is git over https, not the REST API, so it does not count against the API's limit. GitHub allows 60 anonymous API calls an hour per address: with 4 repositories checked hourly the worst hour (all four moved, none deployed since) costs **16 calls**, and a quiet hour none. Between runs nothing of Hermes runs.
 
-**When a compare gets no answer** (the rate limit, GitHub's secondary limit, no network, an error on GitHub's side), Hermes cannot tell a new commit from a force-push back, so it **sends nothing for that repository and keeps its state**: the next run asks again, and this run exits 1 so Argus shows it. After a rate-limit refusal Hermes asks GitHub nothing more that run. When GitHub answers that it no longer has the old commit (404, or no shared history: a force-push), the request goes, with a warning that `main` was rewritten.
+**When a compare gets no answer** (the rate limit, GitHub's secondary limit, no network, an error on GitHub's side), Hermes cannot tell a new commit from a force-push back, so it **sends nothing for that repository and keeps its state**: the next run asks again, and this run exits 1 so Argus shows it. After a rate-limit refusal Hermes asks GitHub nothing more that run. A 404 can mean two things, so Hermes asks once more for the new commit itself (`/commits/<sha>`, the sha alone): when GitHub does not know it yet (the API can lag a moment behind the push `ls-remote` already sees), that is the same as no answer, and the next run asks again; when GitHub knows it, the old commit is gone (a force-push) and the request goes, with a warning that `main` was rewritten. When `main` is behind what Zeus deployed (pushed back past his deploy), it is a warning and no request, as for a move back.
 
 ## What it never does
 - It never clones, fetches, checks out or stores a repository: `git ls-remote` lists one ref, and the API gives text Hermes copies a few lines of. The tests run a fake `git` that refuses anything but `ls-remote` and check every call.
-- It never sends a token or a login: no credential helper, no prompt (`GIT_TERMINAL_PROMPT=0`), no `Authorization` header.
+- It never sends a token or a login of its own: no credential helper, no prompt (`GIT_TERMINAL_PROMPT=0`), no `Authorization` header, and over ssh only the key named in `fetch.github.keys`. What the host's git or ssh config adds for `github.com` still applies (above).
 - It never sends a request on a first look (installing it floods nothing), never sends one when `main` moved backwards or when it cannot tell which way it moved, and sends one request per move of `main`, however many commits the move holds.
 - It never deploys and never decides: Janus checks the message, Zeus re-checks the commit, the owner approves.
 
 ## Exit status and lines
 One line per repository that changed or was skipped, then `hermes fetch github: 4 repositories looked at, 1 new on main, 2 GitHub API calls`. Exit **0** when every repository was looked at (or skipped on purpose) and every request went through; **1** when one could not be looked at (GitHub unreachable, no `main`, a key GitHub refused, a compare with no answer, an odd value from GitHub), a request did not go through the door (quarantined, held), or Hermes itself failed (config, state file, disk). One repository's trouble is said and counted, its state stays as it was, and the others go on. The state file is `~/.local/state/hermes/github.json` (`docs/files.md`); one run at a time (`github.lock` beside it).
+
+## Choices the owner accepts
+Three things Hermes does on purpose, written down so the owner can accept them on issue #10:
+- **The host's git and ssh config apply** (the review's L4). Hermes does not run git with `GIT_CONFIG_GLOBAL=/dev/null`, `GIT_CONFIG_NOSYSTEM=1`, `ssh -F /dev/null` or without `SSH_AUTH_SOCK`, because that would also drop the host's proxy and ssh settings, and nobody has checked yet what {{SERVER}} needs there. The cost: a `github.com` rule in that config (another key, a token, an `insteadOf`) is used by Hermes's calls too; while Hermes's deploy key is not registered yet, an `IdentityFile` under `Host github.com` could let `ls-remote` succeed with the owner's key. Keep those entries out, or check the host and isolate later.
+- **Redirects are followed** (the review's L3): the API client follows GitHub's 3xx answers (Python's default), and `ls-remote` git's default (`http.followRedirects=initial`). GitHub answers a renamed repository with a 301 to its new name; refusing redirects would make such a repository fail every hour. No token or login is ever sent, so a redirect can only change which text Hermes reads, and Zeus re-checks every commit against his own allowlist.
+- **A private repository's move back is sent as a request**: the anonymous API cannot see it, so Hermes cannot tell a force-push back from a new commit there. Zeus still checks the commit is on `main`, and nothing deploys without the owner's yes.
 
 ## Install on {{SERVER}}
 Each step needs the owner's yes. Nothing here changes the door, the other routes or Zeus.
@@ -76,7 +85,7 @@ Each step needs the owner's yes. Nothing here changes the door, the other routes
 **Check first:**
 - **Zeus is installed** and his queue is on: `systemctl --user is-active zeus-queue.path` says `active`, and `~/.local/share/zeus/requests/` exists (the `deploy-request` route's `to` must be a folder, or `hermes check-config` fails).
 - **Janus is installed** as `~/.local/bin/janus`.
-- **The door's unit.** `hermes fetch github` runs the door for its own requests and retries a held one on every run, so it does not need `hermes-door.path`. If `hermes-door.path` is installed, its `hermes-door.service` (and `hermes-taildrop.service`) should carry the line `hermes-github.service` has, `Environment=HERMES_JANUS=%h/.local/bin/janus`, because a user unit's PATH may have no `~/.local/bin` (`systemctl --user show-environment` shows it). Otherwise the path unit can reach a new request first, find no Janus and hold it until the next run.
+- **The door's unit.** `hermes fetch github` runs the door for its own requests and re-checks a held one on every run, so it does not need `hermes-door.path`. If `hermes-door.path` is installed, its `hermes-door.service` (and `hermes-taildrop.service`) should carry the line `hermes-github.service` has, `Environment=HERMES_JANUS=%h/.local/bin/janus`, because a user unit's PATH may have no `~/.local/bin` (`systemctl --user show-environment` shows it). Otherwise the path unit can reach a new request first, find no Janus and hold it until the next run.
 - **A private repository** (optional; without this it is skipped every hour with one line): make Hermes's own key, `ssh-keygen -t ed25519 -N '' -C hermes-github -f ~/.config/hermes/keys/<name>`, keep it at mode 600, add `~/.config/hermes/keys/<name>.pub` on GitHub as a **deploy key of that repository with write access left off**, and make sure `github.com` is in `~/.ssh/known_hosts` with the fingerprints GitHub publishes (`BatchMode` refuses an unknown host). Then name it under `fetch.github.keys`.
 
 **Steps:**

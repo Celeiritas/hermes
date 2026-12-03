@@ -16,7 +16,8 @@ from his own allowlist and checks the commit is on it before anything else.
 - A private repository is watched only with Hermes's own read-only deploy key (fetch.github "keys"); its request
   carries only the commits, because the anonymous API cannot see it. Without a key it is skipped with one line.
 - While the route is closed (enabled: false) the requests are kept in the state file for the Delivery page; when it
-  opens, a kept request goes only if its commit is still main's tip, with `seen` set to that moment.
+  opens, a kept request goes only if its commit is still main's tip, with `seen` set to that moment. A request Janus
+  could not check yet (held) gets the same check on every run, and is set aside when it no longer holds.
 - One repository's trouble (an odd value from GitHub, a failure) is said and counted; the others go on."""
 import fcntl
 import http.client
@@ -58,6 +59,7 @@ INVISIBLE = re.compile("[\x00-\x1f\x7f-\x9f​-‏ -‮⁠-⁩﻿]+")
 LOGIN = ("could not read username", "terminal prompts disabled", "authentication failed", "not found")
 FAILED = ("failure", "timed_out", "cancelled", "action_required", "startup_failure")
 GONE = (404, 422)                                # the compare: GitHub no longer has a commit, or no common history
+REFRESH = 24 * 3600                              # a held request older than this goes again as a fresh copy (Zeus: 72 h)
 SENDER = {"via": "fetch", "fetch": NAME, "key": None, "node": None, "user": None}
 
 
@@ -279,21 +281,31 @@ def checks(doc):
     return "success"
 
 
-def compare(api, repo, base, sha):
+def compare(api, repo, base, sha, known=False):
     """The compare base...sha, or None when GitHub no longer has base or the two share no history (a force-push).
+    A 404 can also mean the API has not caught up with the push that ls-remote already sees, so unless `sha` is known
+    to GitHub already, one more call asks for the commit itself: GitHub not knowing it yet is Retry, not a force-push.
     Raises Retry when GitHub could not answer (the rate limit, no network, its own error)."""
     try:
         return api.json("/repos/%s/compare/%s...%s" % (repo, base, sha))
     except ApiError as e:
-        if e.code in GONE:
-            return None
-        raise Retry("GitHub could not compare %s...%s (%s)" % (base[:7], sha[:7], e))
+        if e.code not in GONE:
+            raise Retry("GitHub could not compare %s...%s (%s)" % (base[:7], sha[:7], e))
+    if not known:
+        try:
+            api.get("/repos/%s/commits/%s" % (repo, sha), accept="application/vnd.github.sha")   # the sha alone, as text
+        except ApiError as e:
+            if e.code in GONE:
+                raise Retry("GitHub does not know %s yet" % sha[:7])
+            raise Retry("GitHub could not say whether it knows %s (%s)" % (sha[:7], e))
+    return None
 
 
 def details(api, w, seen, base, sha):
     """What Zeus shows about the new commit -> (info, way, problems).
     - way: the compare seen...sha says how main moved since Hermes last looked: ahead, behind, diverged, or gone (GitHub
       no longer has `seen`: a force-push). It must answer; when GitHub can't, Retry (nothing is sent, the state stays).
+      "older" when main is behind what Zeus deployed (a force-push back past his deploy): no request either.
     - info: the subject, the changelog bullets and VERSION from the compare base...sha, base being what Zeus has
       deployed (one call when base is seen); VERSION itself when it did not change; the check runs. A VERSION or check
       call that fails only leaves its field out and adds a problem."""
@@ -303,7 +315,10 @@ def details(api, w, seen, base, sha):
     if way == "behind":
         return info, way, problems                   # no request, so no more calls
     if base != seen:
-        doc = compare(api, w.repo, base, sha) or doc   # Zeus's commit gone from GitHub: what changed since `seen`
+        since = compare(api, w.repo, base, sha, known=True)   # GitHub knows sha by now: the call above said so
+        if since is not None and since.get("status") == "behind":
+            return info, "older", problems
+        doc = since or doc                           # Zeus's commit gone from GitHub: what changed since `seen`
     doc = doc or {}
     head = next((c for c in doc.get("commits") or [] if isinstance(c, dict) and c.get("sha") == sha), None)
     if head and isinstance(head.get("commit"), dict):
@@ -451,6 +466,10 @@ def look_at(w, last, api, env, say, warn):
     if way == "behind":
         warn("warning: %s: main moved back from %s to %s (a force-push?); no deploy request" % (w.repo, seen[:7], sha[:7]))
         return sha, None, entry
+    if way == "older":
+        warn("warning: %s: main is %s, older than %s that Zeus deployed (a force-push?); no deploy request"
+             % (w.repo, sha[:7], base[:7]))
+        return sha, None, entry
     if way in ("diverged", "gone"):
         warn("warning: %s: main was rewritten (%s is not after %s; a force-push?); Zeus checks the commit is on main "
              "before anything else" % (w.repo, sha[:7], seen[:7]))
@@ -458,6 +477,69 @@ def look_at(w, last, api, env, say, warn):
     what = (sha[:7], msg.get("version"), "(%s)" % msg["subject"] if msg.get("subject") else None)
     say("%s: new on main: %s" % (w.repo, " ".join(x for x in what if x)))
     return sha, msg, entry
+
+
+def stale(seen):
+    """True when `seen` is over REFRESH old, or not a time at all."""
+    try:
+        return time.time() - datetime.fromisoformat(str(seen)).timestamp() > REFRESH
+    except (TypeError, ValueError, OverflowError, OSError):
+        return True
+
+
+def set_aside(item, why):
+    """As `hermes discard` does: the held arrival moves to the dated set-aside folder (never deleted), and the log says
+    why. Raises door.DoorError when it cannot be moved (the door took it meanwhile)."""
+    aside = Path(os.path.expanduser(door.SET_ASIDE)) / time.strftime(".set-aside-%Y%m%d-%H%M%S") / item["id"]
+    door.move(Path(item["path"]), aside)
+    meta = door.read_meta(aside) or {"id": item["id"], "route": item["route"], "name": item["name"]}
+    log.write(door.entry(meta, "discarded", to=config.short(aside), reasons=["Set aside by hermes fetch github: %s." % why]))
+
+
+def held_requests(cfg, route, tips, going, env, say, warn):
+    """Requests on the route that Janus could not check yet (held) get the same re-check as kept ones, before anything
+    new is staged. One goes through the door again only while its commit is still main's tip, Zeus has not deployed it
+    and no other request of its repository goes this run (`going`, which it joins); otherwise it is set aside, never
+    deleted. One whose `seen` is over a day old, or whose `previous` is no longer what Zeus deployed, is set aside for a
+    fresh copy (Zeus's 72 hours count from `seen`); a recent one goes again as it is, so the path unit can't take it
+    first. A repository not looked at this run keeps its held request for the next.
+    -> ({id: name} to put through the door again, fresh copies to stage)"""
+    again, fresh, moved = {}, [], False
+    for item in log.items(cfg, "held"):
+        if item["route"] != route.id:
+            continue
+        msg = log.read_json(Path(item["path"]) / "data")
+        if not (isinstance(msg, dict) and msg.get("type") == "deploy-request" and isinstance(msg.get("repo"), str)):
+            again[item["id"]] = item["name"]           # not a request Hermes can read: Janus judges it
+            continue
+        repo, sha = msg["repo"], msg.get("sha")
+        if repo not in tips:
+            continue                                   # not looked at this run: it waits for the next one
+        deployed = zeus_deployed(repo, env)
+        why = ("another request of %s goes this run" % repo if repo in going else
+               "it is no longer main's tip" if tips[repo] != sha else
+               "Zeus deployed it" if deployed == sha else None)
+        previous = deployed or msg.get("previous")
+        if why is None and previous == msg.get("previous") and not stale(msg.get("seen")):
+            going.add(repo)
+            again[item["id"]] = item["name"]
+            continue
+        try:
+            set_aside(item, why or "a fresh copy goes instead")
+            moved = True
+        except door.DoorError as e:
+            warn("warning: %s: the held request for %s could not be set aside: %s" % (repo, str(sha)[:7], e))
+            continue
+        if why:
+            say("%s: the held request for %s is set aside: %s" % (repo, str(sha)[:7], why))
+        else:
+            going.add(repo)
+            fresh.append(dict(msg, previous=previous, seen=log.now()))
+            say("%s: the held request for %s goes again as a fresh copy (seen now, previous what Zeus deployed)"
+                % (repo, str(sha)[:7]))
+    if moved:
+        log.update_alert(cfg)
+    return again, fresh
 
 
 def look(cfg, route, watches, path, env, out):
@@ -501,17 +583,17 @@ def look(cfg, route, watches, path, env, out):
     looked = len(tips)
 
     kept = dict(state.get("kept") or {})
-    ids, bad = {}, 0
+    ids, again, bad = {}, {}, 0
     if not route.enabled:
         for msg in new:
             kept[msg["repo"]] = msg                      # the newest per repository; the Delivery page lists them
             say("%s: route %s is closed, so the request is kept for the Delivery page" % (msg["repo"], route.id))
         state["kept"] = kept
     else:
-        fresh_repos = {n["repo"] for n in new}
+        going = {n["repo"] for n in new}
         outgoing = list(new)
         for repo, msg in sorted(kept.items()):
-            if repo in fresh_repos:
+            if repo in going:
                 del kept[repo]                           # a newer request replaces it
             elif repo not in tips:
                 continue                                 # not looked at this run: it waits for the next one
@@ -521,7 +603,10 @@ def look(cfg, route, watches, path, env, out):
                     % (repo, str(msg.get("sha"))[:7]))
             else:
                 del kept[repo]
+                going.add(repo)
                 outgoing.append(dict(msg, previous=zeus_deployed(repo, env) or msg.get("previous"), seen=log.now()))
+        again, fresh = held_requests(cfg, route, tips, going, env, say, warn)   # before staging: the stale ones leave first
+        outgoing += fresh
         for msg in outgoing:
             name = file_name(msg)
             ids[send.stage_arrival(route, name, data=encode(msg), sender=dict(SENDER), message={"type": "deploy-request"})] = name
@@ -530,10 +615,9 @@ def look(cfg, route, watches, path, env, out):
             changed = True
     if changed:
         write_state(path, state)       # after staging: a crash in between sends a request twice, never loses one
-    held = {i["id"]: i["name"] for i in log.items(cfg, "held") if i["route"] == route.id}
-    if ids or held:                    # a request Janus could not check yet goes through the door again on every run
-        door.run(env, out, only=set(ids) | set(held), cfg=cfg, quiet=True)
-        bad = send.report(cfg, {**held, **ids}, out)
+    if ids or again:                   # a held request still worth sending goes through the door again
+        door.run(env, out, only=set(ids) | set(again), cfg=cfg, quiet=True)
+        bad = send.report(cfg, {**again, **ids}, out)
     n = sum(1 for w in watches if not w.skip)
     summary = "%d repositor%s looked at, %s" % (looked, "y" if looked == 1 else "ies",
                                                  "%d new on main" % len(new) if new else "nothing new on main")
