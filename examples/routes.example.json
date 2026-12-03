@@ -24,6 +24,6 @@
     "decks":  { "job": "hermes-decks", "route": "lesson",
                 "repo": "git@github-realm:you/realm.git", "paths": ["decks/*.json"] },
     "github": { "job": "hermes-github", "route": "deploy-request",
-                "repos": ["Celeiritas/argus-ui", "Celeiritas/hermes", "you/realm"] }
+                "keys": { "you/realm": "~/.config/hermes/keys/realm" } }
   }
 }

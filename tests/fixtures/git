@@ -1,0 +1,40 @@
+#!/usr/bin/env python3
+"""A fake git for Hermes's tests. It answers only `git [-c k=v]... ls-remote <url> refs/heads/main`, from the JSON file
+$HERMES_FAKE_REMOTES (url -> answer). An answer is a 40-hex commit, or:
+    login   GitHub wants a login (what anonymous https gets for a private repository)
+    denied  GitHub refused the ssh key
+    offline GitHub cannot be reached
+    nomain  the repository has no main branch
+A url missing from the file is "login" too, as on GitHub. Every call is appended to $HERMES_FAKE_GIT_LOG as one JSON
+line (the arguments, GIT_SSH_COMMAND, GIT_TERMINAL_PROMPT, the working folder), so a test can prove that Hermes only
+lists a ref and never clones, fetches or checks anything out. Any other command exits 2."""
+import json
+import os
+import sys
+
+args = sys.argv[1:]
+log = os.environ.get("HERMES_FAKE_GIT_LOG")
+if log:
+    with open(log, "a", encoding="utf-8") as f:
+        f.write(json.dumps({"args": args, "ssh": os.environ.get("GIT_SSH_COMMAND"),
+                            "prompt": os.environ.get("GIT_TERMINAL_PROMPT"), "cwd": os.getcwd()}) + "\n")
+while args[:1] == ["-c"]:
+    args = args[2:]
+if len(args) != 3 or args[0] != "ls-remote" or args[2] != "refs/heads/main":
+    print("fake git: only ls-remote <url> refs/heads/main", file=sys.stderr)
+    sys.exit(2)
+url = args[1]
+with open(os.environ["HERMES_FAKE_REMOTES"], encoding="utf-8") as f:
+    answer = json.load(f).get(url, "login")
+if answer == "login":
+    print("fatal: could not read Username for 'https://github.com': terminal prompts disabled", file=sys.stderr)
+    sys.exit(128)
+if answer == "denied":
+    print("git@github.com: Permission denied (publickey).\nfatal: Could not read from remote repository.", file=sys.stderr)
+    sys.exit(128)
+if answer == "offline":
+    print("fatal: unable to access '%s': Could not resolve host: github.com" % url, file=sys.stderr)
+    sys.exit(128)
+if answer == "nomain":
+    sys.exit(0)
+print("%s\trefs/heads/main" % answer)

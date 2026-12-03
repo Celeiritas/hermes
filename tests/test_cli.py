@@ -1,4 +1,5 @@
 """The hermes command line and its version (python3 -m hermes from the checkout)."""
+import json
 import subprocess
 import sys
 import unittest
@@ -18,6 +19,9 @@ class CliTest(unittest.TestCase):
     def test_version_matches_the_version_file(self):
         self.assertEqual(hermes.version(), VERSION)
         self.assertRegex(VERSION, r"^\d+\.\d+\.\d+$")
+
+    def test_the_delivery_plugin_carries_the_same_version(self):
+        self.assertEqual(json.loads((ROOT / "plugin" / "plugin.json").read_text())["version"], VERSION)
 
     def test_version_flag(self):
         r = run("--version")
