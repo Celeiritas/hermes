@@ -4,7 +4,7 @@ import sys
 
 import json
 
-from hermes import config, door, keys, log, receive, send, version
+from hermes import config, door, fetch, keys, log, receive, send, version
 
 DESCRIPTION = "Hermes carries files and short messages between the devices of one tailnet. It never runs, unpacks or installs anything."
 
@@ -105,6 +105,10 @@ def build_parser():
     p.set_defaults(func=lambda a: send.message(a.route, sys.stdin.buffer.read(send.MESSAGE_MAX + 1), user=a.user))
     p = sub.add_parser("collect", help="retry the outbox, then pick up the phones' Taildrops (hermes-taildrop.timer)")
     p.set_defaults(func=lambda a: send.collect())
+    p = sub.add_parser("fetch", help="run a fetcher now: github looks at main of each allowlisted repository and sends "
+                                     "Zeus a deploy request for a new commit (hermes-github.timer)")
+    p.add_argument("name", choices=fetch.NAMES, help="the fetcher (github)")
+    p.set_defaults(func=lambda a: fetch.run(a.name))
     p = sub.add_parser("log", help="the delivery log, newest last")
     p.add_argument("--json", action="store_true", help="one JSON object per line, as in the log file")
     p.add_argument("-n", type=int, default=50, metavar="N", help="how many lines (default 50; 0 = all)")

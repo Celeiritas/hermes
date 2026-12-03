@@ -1,0 +1,14 @@
+# hermes-github.timer: every hour; Persistent=true catches up a run missed while the server was off. Nothing runs
+# between runs. Install (docs/fetch-github.md):
+#   cp units/hermes-github.* ~/.config/systemd/user/ && systemctl --user daemon-reload && systemctl --user enable --now hermes-github.timer
+[Unit]
+Description=Hermes: look for new commits on main, every hour
+
+[Timer]
+OnCalendar=hourly
+Persistent=true
+RandomizedDelaySec=5min
+Unit=hermes-github.service
+
+[Install]
+WantedBy=timers.target

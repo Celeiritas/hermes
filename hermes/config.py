@@ -22,6 +22,7 @@ TAILDROP = "taildrop:"
 TAILSCALE = "tailscale"                        # or $HERMES_TAILSCALE
 SS = "ss"                                      # or $HERMES_SS: lists the listening sockets (iproute2)
 IPV4 = re.compile(r"^\d{1,3}(\.\d{1,3}){3}$")
+REPO = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*$")   # a GitHub repository, owner/name
 
 
 def config_path():
@@ -198,6 +199,8 @@ def check(path=None, janus=None, vals=None):
         for name, job in fetch.items():
             if not isinstance(job, dict) or job.get("route") not in routes:
                 err('fetch.%s: "route" must name a route defined under routes.' % name)
+        if isinstance(fetch.get("github"), dict):
+            _check_github(cfg, fetch["github"])
         cfg.fetch = fetch
 
     _check_janus(cfg, Path(janus or janus_path()))
@@ -262,6 +265,21 @@ def _check_route(cfg, rid, raw, declared):
     if "prefix" in raw and (not isinstance(prefix, str) or any(c in prefix for c in "/\\\0")):
         err('route %s: "prefix" must be plain text with no slashes, not %r.' % (rid, prefix))
     cfg.routes[rid] = r
+
+
+def _check_github(cfg, job):
+    """fetch.github (hermes fetch github, docs/fetch-github.md): "repos", when it is there, lists owner/name; without
+    it Hermes watches Zeus's allowlist. "keys" maps a private repository to Hermes's own read-only deploy key."""
+    err = cfg.errors.append
+    repos = job.get("repos")
+    if "repos" in job and not (isinstance(repos, list) and all(isinstance(r, str) and REPO.match(r) for r in repos)):
+        err('fetch.github: "repos" must be a list of GitHub repositories as owner/name, e.g. ["you/argus-ui"]; leave '
+            "it out to watch every repository in Zeus's allowlist.")
+    keys = job.get("keys", {})
+    if not isinstance(keys, dict) or not all(isinstance(k, str) and REPO.match(k) and isinstance(v, str) and v.strip()
+                                             for k, v in keys.items()):
+        err('fetch.github: "keys" must map owner/name to Hermes\'s read-only deploy key for that repository, e.g. '
+            '{ "you/realm": "~/.config/hermes/keys/realm" }.')
 
 
 def _check_janus(cfg, path):

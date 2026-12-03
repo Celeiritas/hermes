@@ -1,0 +1,12 @@
+# hermes-github.service: one run of `hermes fetch github` (docs/fetch-github.md, design §4): one `git ls-remote` per
+# watched repository, the GitHub REST API (anonymous) only when main moved, and one deploy request per new commit
+# through the door into Zeus's requests/. Started by hermes-github.timer every hour and by "Check now" on the Delivery
+# page. A user unit's PATH has no ~/.local/bin, so the door is told where Janus is.
+[Unit]
+Description=Hermes: look for new commits on main and send Zeus deploy requests
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/hermes fetch github
+Environment=HERMES_JANUS=%h/.local/bin/janus
+Nice=10

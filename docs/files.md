@@ -29,8 +29,29 @@ Everything Hermes writes, where, and in what shape. Paths are on {{SERVER}}; `<s
 - `id` is `YYYYMMDD-HHMMSS-<6 hex>`, the arrival's folder name everywhere.
 - `sender.node` and `sender.user` are `null` when `tailscale whois` failed, and `sender.whois_error` says why.
 - `subpath` (optional, subpath routes only): a relative folder under the route's `to`, e.g. `"Some Show"`. Fetch jobs set it.
-- Outbound items (`hermes send`, `hermes message` on a `taildrop:` route) have `"direction": "out"`, `"sender": { "via": "local", "user": "<who ran it>" }` and, for a file, `"source"`: the original's path. The phones' files have `"sender": { "via": "taildrop", "key": null, "node": null, "user": null }` (Tailscale doesn't say which of the owner's devices sent a Taildrop). Fetch jobs will add `"via": "fetch"` with `"fetch": "<job>"`.
-- Messages carry `"message": { "type": "note" | "link" | "magnet" }`; their `data` is the text as it will be delivered (a magnet URI in `<hash8>.magnet`, the note or link in a `.txt`), so Janus checks exactly what lands.
+- Outbound items (`hermes send`, `hermes message` on a `taildrop:` route) have `"direction": "out"`, `"sender": { "via": "local", "user": "<who ran it>" }` and, for a file, `"source"`: the original's path. The phones' files have `"sender": { "via": "taildrop", "key": null, "node": null, "user": null }` (Tailscale doesn't say which of the owner's devices sent a Taildrop). Fetch jobs write `"via": "fetch"` with `"fetch": "<name>"`, the fetch's name in `routes.json` (`github`; Janus's sender `fetch:github`).
+- Messages carry `"message": { "type": "note" | "link" | "magnet" | "deploy-request" }`; their `data` is the text as it will be delivered (a magnet URI in `<hash8>.magnet`, the note or link in a `.txt`), so Janus checks exactly what lands.
+
+## The deploy-request message (written by `hermes fetch github`)
+A new commit on `main` of a watched repository becomes one arrival on the `deploy-request` route, named `<name>-<sha7>.json`, whose `data` is one JSON object (the fields of Zeus's `docs/contract.md` §1; how each is found: `docs/fetch-github.md`):
+```json
+{ "type": "deploy-request", "repo": "you/argus-ui", "sha": "<40 hex>", "previous": "<40 hex>",
+  "subject": "Say why a plugin folder is left out (4.72.1) (#90)", "version": "4.72.1", "checks": "pending",
+  "changelog": ["- **Say why a plugin folder is left out.** …"], "seen": "2026-12-02T21:05:12-07:00" }
+```
+- `type`, `repo` (`owner/name`), `sha`, `previous` (the commit Hermes saw on `main` before), `changelog` (a list, maybe empty) and `seen` are always there; `subject`, `version` and `checks` (`success`, `failure`, `pending`, `none`) only when the GitHub API gave them, so never for a private repository.
+- 4 KB at most (Janus's `deploy-request` kind); changelog lines go from the end until it fits.
+- `meta.json` has `"sender": { "via": "fetch", "fetch": "github", "key": null, "node": null, "user": null }` and `"message": { "type": "deploy-request" }`; the log line's `from` is `github`.
+- **Zeus treats it as a hint.** He fetches `main` of the repository from his own allowlist and checks the commit is on it before anything else; a repository not in his allowlist is refused and nothing is fetched.
+
+## `~/.local/state/hermes/github.json` (`hermes fetch github`'s state)
+```json
+{ "version": 1, "repos": { "you/argus-ui": { "sha": "<40 hex>", "since": "2026-12-02T21:05:12-07:00" } },
+  "kept": { "you/hermes": { "type": "deploy-request", "repo": "you/hermes", "…": "…" } } }
+```
+- `repos`: the commit last seen on `main` of each watched repository and when Hermes first saw it. A repository that is not there yet gets a first look: recorded, nothing sent.
+- `kept`: the newest request per repository while the `deploy-request` route is closed (the Delivery page's "New on main"); sent on the first run after the route opens, then emptied.
+- Written only when something changed (a quiet run writes nothing), atomically, after the requests are staged: a crash in between sends a request twice, never loses one. A file that cannot be read is set aside as `github.json.set-aside-YYYYMMDD-HHMMSS` and every repository gets a first look. `github.lock` beside it keeps runs one at a time.
 
 ## `verdict.json` (Janus's answer, saved by the door)
 ```json
