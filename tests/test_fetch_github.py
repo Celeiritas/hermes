@@ -20,7 +20,7 @@ from hermes.fetch import github
 
 ROOT = Path(__file__).resolve().parent.parent
 FIXTURES = ROOT / "tests" / "fixtures"
-A1, A2, A3 = "a1" * 20, "a2" * 20, "a3" * 20          # main of you/argus-ui, one after the other
+A1, A2, A3, A4 = "a1" * 20, "a2" * 20, "a3" * 20, "a4" * 20   # main of you/argus-ui, one after the other
 H1, H2 = "b1" * 20, "b2" * 20                          # main of you/hermes
 R1, R2 = "c1" * 20, "c2" * 20                          # main of you/realm (private)
 ISO = re.compile(r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d[+-]\d\d:\d\d$")
@@ -290,19 +290,145 @@ class FetchGithubTest(unittest.TestCase):
         self.assertEqual(list(self.delivered()), ["argus-ui-a2a2a2a.json"])
 
     # --- GitHub saying no, or not answering ---
-    def test_the_rate_limit_stops_the_api_and_the_request_goes_without_details(self):
+    def test_when_github_cannot_say_how_main_moved_nothing_is_sent_and_the_next_run_asks_again(self):
         self.first_look()
         self.main("you/argus-ui", A2)
         self.main("you/hermes", H2)
         limit = (403, {"message": "API rate limit exceeded"}, {"X-RateLimit-Remaining": "0", "X-RateLimit-Reset": "1767225600"})
         self.api.answers["/repos/you/argus-ui/compare/%s...%s" % (A1, A2)] = limit
         code, out, err = self.fetch()
-        self.assertEqual((code, err), (0, ""), err)
-        self.assertIn("you/argus-ui: no details from the compare: GitHub's anonymous limit is used up until", out)
+        self.assertEqual(code, 1)
+        self.assertIn("you/argus-ui: main moved, but GitHub could not compare a1a1a1a...a2a2a2a (GitHub's anonymous limit "
+                      "is used up until", err)
+        self.assertIn("nothing is sent, the next run asks again", err)
+        self.assertIn("you/hermes: main moved, but GitHub could not compare", err)
         self.assertEqual(len(self.api.calls), 1)                           # nothing more asked this run
+        self.assertEqual(self.delivered(), {})
+        st = json.loads(self.state.read_text())
+        self.assertEqual((st["repos"]["you/argus-ui"]["sha"], st["repos"]["you/hermes"]["sha"]), (A1, H1))   # unchanged
+        self.compare("you/argus-ui", A1, A2)                               # the next hour GitHub answers
+        self.compare("you/hermes", H1, H2)
+        code, out, err = self.fetch()
+        self.assertEqual((code, err), (0, ""), err)
+        self.assertEqual(sorted(self.delivered()), ["argus-ui-a2a2a2a.json", "hermes-b2b2b2b.json"])
+        self.assertEqual(self.delivered()["argus-ui-a2a2a2a.json"]["version"], "4.72.1")
+
+    def test_a_backwards_move_while_github_fails_is_never_a_request(self):
+        self.first_look()
+        self.main("you/argus-ui", A2)
+        self.compare("you/argus-ui", A1, A2)
+        self.fetch()
+        self.main("you/argus-ui", A1)                                      # force-pushed back while GitHub fails
+        for answer in [(503, {"message": "busy"}, {}), (403, {"message": "secondary"}, {"Retry-After": "60", "X-RateLimit-Remaining": "40"})]:
+            with self.subTest(answer[0]):
+                self.api.answers["/repos/you/argus-ui/compare/%s...%s" % (A2, A1)] = answer
+                code, out, err = self.fetch()
+                self.assertEqual(code, 1)
+                self.assertIn("nothing is sent, the next run asks again", err)
+                self.assertEqual(list(self.delivered()), ["argus-ui-a2a2a2a.json"])
+        code, out, err = self.fetch(HERMES_GITHUB_API="http://127.0.0.1:9")   # nobody listens: no network
+        self.assertEqual(code, 1)
+        self.assertIn("GitHub could not be asked", err)
+        self.compare("you/argus-ui", A2, A1, status="behind")             # GitHub answers again: a warning, no request
+        code, out, err = self.fetch()
+        self.assertEqual(code, 0)
+        self.assertIn("main moved back from a2a2a2a to a1a1a1a", err)
+        self.assertEqual(list(self.delivered()), ["argus-ui-a2a2a2a.json"])
+
+    def test_a_compare_github_no_longer_has_is_sent_as_rewritten(self):
+        self.first_look()
+        self.main("you/argus-ui", A2)                                      # no compare answer: GitHub says 404
+        code, out, err = self.fetch()
+        self.assertEqual(code, 0, err)
+        self.assertIn("main was rewritten", err)
+        self.assertEqual(self.delivered()["argus-ui-a2a2a2a.json"]["previous"], A1)
+
+    # --- previous is what Zeus deployed (H1) ---
+    def zeus_deployed(self, repo, sha):
+        p = self.home / ".local/share/zeus/state" / (repo.replace("/", "--") + ".json")
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(json.dumps({"repo": repo, "deployed": {"sha": sha, "version": "4.72.0", "at": "x", "id": "y"},
+                                 "previous": None, "history": []}))
+
+    def test_previous_is_what_zeus_deployed_so_every_unapproved_commit_counts(self):
+        self.zeus_deployed("you/argus-ui", A1)
+        self.first_look()
+        self.main("you/argus-ui", A2)                                      # C1, not approved yet
+        self.compare("you/argus-ui", A1, A2)
+        self.fetch()
+        self.main("you/argus-ui", A3)                                      # C2 while Zeus still runs A1
+        self.compare("you/argus-ui", A2, A3, changelog="@@ -1 +1,2 @@\n+- only the newest\n")
+        self.compare("you/argus-ui", A1, A3, changelog="@@ -1 +1,3 @@\n+- the newest\n+- and the one before\n")
+        calls = len(self.api.calls)
+        code, out, err = self.fetch()
+        self.assertEqual((code, err), (0, ""), err)
+        msg = self.delivered()["argus-ui-a3a3a3a.json"]
+        self.assertEqual((msg["previous"], msg["changelog"]), (A1, ["- the newest", "- and the one before"]))
+        self.assertEqual(self.api.paths()[calls:calls + 2], ["/repos/you/argus-ui/compare/%s...%s" % (A2, A3),   # which way
+                                                             "/repos/you/argus-ui/compare/%s...%s" % (A1, A3)])  # what changed
+        self.assertEqual(json.loads(self.state.read_text())["repos"]["you/argus-ui"]["sha"], A3)
+        self.zeus_deployed("you/argus-ui", "broken")                       # a record Hermes can't use: last seen
+        self.main("you/argus-ui", A4)
+        self.compare("you/argus-ui", A3, A4)
+        self.fetch()
+        self.assertEqual(self.delivered()["argus-ui-a4a4a4a.json"]["previous"], A3)
+
+    def test_nothing_is_sent_for_what_zeus_deployed_already(self):
+        self.first_look()
+        self.main("you/argus-ui", A2)
+        self.zeus_deployed("you/argus-ui", A2)                             # zeus request, approved before Hermes looked
+        code, out, err = self.fetch()
+        self.assertEqual((code, err), (0, ""), err)
+        self.assertIn("you/argus-ui: main is a2a2a2a, which Zeus has deployed already; no request", out)
+        self.assertEqual((self.delivered(), self.api.calls), ({}, []))
+
+    # --- one repository's trouble (M3) ---
+    def test_odd_values_from_github_never_stop_the_run(self):
+        self.first_look()
+        self.main("you/argus-ui", A2)
+        self.main("you/hermes", H2)
+        self.compare("you/argus-ui", A1, A2, message="Fix \ud800 the\u202eend")    # a lone surrogate, a bidi override
+        self.compare("you/hermes", H1, H2)
+        self.api.answers["/repos/you/hermes/compare/%s...%s" % (H1, H2)][1]["commits"][-1]["commit"] = "not an object"
+        code, out, err = self.fetch()
+        self.assertEqual((code, err), (0, ""), err)
         got = self.delivered()
-        self.assertEqual(sorted(got), ["argus-ui-a2a2a2a.json", "hermes-b2b2b2b.json"])
-        self.assertEqual(sorted(got["hermes-b2b2b2b.json"]), ["changelog", "previous", "repo", "seen", "sha", "type"])
+        self.assertEqual(got["argus-ui-a2a2a2a.json"]["subject"], "Fix ? the end")
+        self.assertNotIn("subject", got["hermes-b2b2b2b.json"])
+        for bad in ("\u0085", "\u200b", "\u2028", "\u202e", "\u2066", "\ufeff", "\x1b"):
+            self.assertEqual(github.clip("a%sb" % bad, 10), "a b")
+
+    def test_one_repository_failing_leaves_its_state_and_the_others_go(self):
+        self.first_look()
+        self.main("you/argus-ui", A2)
+        self.main("you/hermes", H2)
+        self.compare("you/hermes", H1, H2)
+        real = github.details
+
+        def details(api, w, *args):
+            if w.repo == "you/argus-ui":
+                raise KeyError("something odd")
+            return real(api, w, *args)
+        with mock.patch.object(github, "details", side_effect=details):
+            code, out, err = self.fetch()
+        self.assertEqual(code, 1)
+        self.assertIn("you/argus-ui: unexpected error (see ~/.local/share/hermes/log/fetch-errors.log); its state is kept", err)
+        self.assertEqual(list(self.delivered()), ["hermes-b2b2b2b.json"])
+        self.assertEqual(json.loads(self.state.read_text())["repos"]["you/argus-ui"]["sha"], A1)
+        self.assertIn("KeyError", (self.home / ".local/share/hermes/log/fetch-errors.log").read_text())
+
+    def test_a_held_request_goes_through_the_door_again_on_the_next_run(self):
+        self.first_look()
+        self.main("you/argus-ui", A2)
+        self.compare("you/argus-ui", A1, A2)
+        code, out, err = self.fetch(HERMES_JANUS=str(self.home / "no-janus"))
+        self.assertEqual(code, 1)
+        self.assertIn("argus-ui-a2a2a2a.json: held", out)
+        self.assertEqual(self.delivered(), {})
+        code, out, err = self.fetch()                                      # Janus is back: no new commit, still delivered
+        self.assertEqual((code, err), (0, ""), err)
+        self.assertIn("argus-ui-a2a2a2a.json: delivered", out)
+        self.assertEqual(list(self.delivered()), ["argus-ui-a2a2a2a.json"])
 
     def test_github_unreachable_is_a_failure_and_the_others_still_go(self):
         self.first_look()
@@ -403,6 +529,49 @@ class FetchGithubTest(unittest.TestCase):
         self.assertEqual((code, err), (0, ""), err)
         self.assertEqual(list(self.delivered()), ["argus-ui-a3a3a3a.json"])
         self.assertEqual(self.delivered()["argus-ui-a3a3a3a.json"]["previous"], A2)
+        self.assertEqual(json.loads(self.state.read_text())["kept"], {})
+
+    def test_a_kept_request_goes_only_while_it_is_main_s_tip_and_with_a_fresh_seen(self):
+        self.write_routes(enabled=False)
+        self.first_look()
+        self.main("you/argus-ui", A2)
+        self.compare("you/argus-ui", A1, A2)
+        self.fetch()
+        st = json.loads(self.state.read_text())
+        st["kept"]["you/argus-ui"]["seen"] = "2026-01-01T00:00:00+00:00"   # kept for a long time
+        self.state.write_text(json.dumps(st))
+        self.write_routes(enabled=True)
+        self.main("you/argus-ui", "offline")                               # not looked at: it waits
+        code, out, err = self.fetch()
+        self.assertEqual((code, self.delivered()), (1, {}))
+        self.assertIn("you/argus-ui", json.loads(self.state.read_text())["kept"])
+        self.main("you/argus-ui", A2)
+        self.zeus_deployed("you/argus-ui", "f" * 40)
+        code, out, err = self.fetch()
+        self.assertEqual((code, err), (0, ""), err)
+        msg = self.delivered()["argus-ui-a2a2a2a.json"]
+        self.assertNotEqual(msg["seen"], "2026-01-01T00:00:00+00:00")      # Zeus counts 72 hours from now, not from then
+        self.assertTrue(ISO.match(msg["seen"]))
+        self.assertEqual(msg["previous"], "f" * 40)                         # and against what Zeus runs now
+        self.assertEqual(json.loads(self.state.read_text())["kept"], {})
+
+    def test_a_kept_request_that_is_no_longer_the_tip_is_dropped(self):
+        self.write_routes(enabled=False)
+        self.first_look()
+        self.main("you/argus-ui", A2)
+        self.compare("you/argus-ui", A1, A2)
+        self.main("you/hermes", H2)
+        self.compare("you/hermes", H1, H2)
+        self.fetch()
+        self.write_routes(enabled=True)
+        self.main("you/argus-ui", A1)                                      # force-pushed back while the route was closed
+        self.compare("you/argus-ui", A2, A1, status="behind")
+        self.zeus_deployed("you/hermes", H2)                               # and Zeus deployed the other one himself
+        code, out, err = self.fetch()
+        self.assertEqual(code, 0, err)
+        self.assertIn("you/argus-ui: the kept request for a2a2a2a is dropped", out)
+        self.assertIn("you/hermes: the kept request for b2b2b2b is dropped", out)
+        self.assertEqual(self.delivered(), {})
         self.assertEqual(json.loads(self.state.read_text())["kept"], {})
 
     def test_a_quarantined_request_is_said_and_not_sent_again(self):

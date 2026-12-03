@@ -39,7 +39,8 @@ A new commit on `main` of a watched repository becomes one arrival on the `deplo
   "subject": "Say why a plugin folder is left out (4.72.1) (#90)", "version": "4.72.1", "checks": "pending",
   "changelog": ["- **Say why a plugin folder is left out.** …"], "seen": "2026-12-02T21:05:12-07:00" }
 ```
-- `type`, `repo` (`owner/name`), `sha`, `previous` (the commit Hermes saw on `main` before), `changelog` (a list, maybe empty) and `seen` are always there; `subject`, `version` and `checks` (`success`, `failure`, `pending`, `none`) only when the GitHub API gave them, so never for a private repository.
+- `type`, `repo` (`owner/name`), `sha`, `previous`, `changelog` (a list, maybe empty) and `seen` are always there; `subject`, `version` and `checks` (`success`, `failure`, `pending`, `none`) only when the GitHub API gave them, so never for a private repository (the anonymous API cannot see one).
+- `previous` is what Zeus has deployed (`deployed.sha` in his `~/.local/share/zeus/state/<owner>--<name>.json`, as `zeus request` reads it), so the files Zeus counts and his "changes the realm's own rules" badge cover every commit not approved yet; before Zeus's first deploy it is the commit Hermes saw on `main` before. `changelog` is what `CHANGELOG.md` gained between `previous` and `sha`.
 - 4 KB at most (Janus's `deploy-request` kind); changelog lines go from the end until it fits.
 - `meta.json` has `"sender": { "via": "fetch", "fetch": "github", "key": null, "node": null, "user": null }` and `"message": { "type": "deploy-request" }`; the log line's `from` is `github`.
 - **Zeus treats it as a hint.** He fetches `main` of the repository from his own allowlist and checks the commit is on it before anything else; a repository not in his allowlist is refused and nothing is fetched.
@@ -50,8 +51,9 @@ A new commit on `main` of a watched repository becomes one arrival on the `deplo
   "kept": { "you/hermes": { "type": "deploy-request", "repo": "you/hermes", "…": "…" } } }
 ```
 - `repos`: the commit last seen on `main` of each watched repository and when Hermes first saw it. A repository that is not there yet gets a first look: recorded, nothing sent.
-- `kept`: the newest request per repository while the `deploy-request` route is closed (the Delivery page's "New on main"); sent on the first run after the route opens, then emptied.
-- Written only when something changed (a quiet run writes nothing), atomically, after the requests are staged: a crash in between sends a request twice, never loses one. A file that cannot be read is set aside as `github.json.set-aside-YYYYMMDD-HHMMSS` and every repository gets a first look. `github.lock` beside it keeps runs one at a time.
+- `kept`: the newest request per repository while the `deploy-request` route is closed (the Delivery page's "New on main"). On a run after the route opens, each is sent if its commit is still `main`'s tip and not what Zeus deployed, with a fresh `previous` and `seen`, and dropped otherwise; one whose repository could not be looked at that run waits.
+- A repository that could not be looked at (no answer from git, a compare GitHub did not answer, an odd value) keeps its entry as it was, so the next run asks again.
+- Written only when something changed (a quiet run writes nothing), atomically (a temporary file, flushed to disk, then renamed), after the requests are staged: a crash in between sends a request twice, never loses one. A file that cannot be read is set aside as `github.json.set-aside-YYYYMMDD-HHMMSS` and every repository gets a first look. `github.lock` beside it keeps runs one at a time.
 
 ## `verdict.json` (Janus's answer, saved by the door)
 ```json
